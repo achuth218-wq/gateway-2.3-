@@ -1,0 +1,110 @@
+name: AI Gateway Onboarding
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - sandbox
+          - dev
+          - qa
+          - preprod
+          - prod
+  pull_request:
+    branches: [main]
+    paths:
+      - konnect/ai-gateway/**
+      - .github/workflows/ai-gateway.yaml
+  push:
+    branches: [main]
+    paths:
+      - konnect/ai-gateway/**
+      - .github/workflows/ai-gateway.yaml
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    strategy:
+      matrix:
+        environment: [sandbox, dev, qa, preprod, prod]
+      fail-fast: false
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.environment }}
+
+    env:
+      KONGCTL_DEFAULT_KONNECT_PAT: ${{ secrets.KONNECT_TOKEN }}
+      KONGCTL_DEFAULT_KONNECT_REGION: ${{ vars.KONNECT_REGION }}
+      AI_GATEWAY_ID: ${{ secrets.AI_GATEWAY_ID }}
+      AI_GATEWAY_NAME: ai-gateway-${{ matrix.environment }}
+      OPENAI_AUTH_HEADER: ${{ secrets.OPENAI_AUTH_HEADER }}
+      ANTHROPIC_AUTH_HEADER: ${{ secrets.ANTHROPIC_AUTH_HEADER }}
+      NO_COLOR: '1'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kongctl
+        run: |
+          curl -sL https://github.com/Kong/kongctl/releases/latest/download/kongctl-linux-amd64.tar.gz | tar -xz
+          sudo mv kongctl /usr/local/bin/
+
+      - name: Validate environment secrets
+        run: |
+          : "${KONGCTL_DEFAULT_KONNECT_PAT:?Set the KONNECT_TOKEN secret}"
+          : "${AI_GATEWAY_ID:?Set the AI_GATEWAY_ID secret}"
+          : "${OPENAI_AUTH_HEADER:?Set the OPENAI_AUTH_HEADER secret}"
+
+      # ── DIFF on Pull Requests ───────────────────────────────────────────
+      - name: Plan and Diff (${{ matrix.environment }})
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          kongctl diff --mode apply \
+            -f konnect/ai-gateway/environments/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/_base/providers.yaml \
+            -f konnect/ai-gateway/policies/gpt-4o/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/policies/claude/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/_base/models.yaml \
+            --region "$KONGCTL_DEFAULT_KONNECT_REGION" \
+            -o text | tee diff-${{ matrix.environment }}.txt
+
+          {
+            echo "## AI Gateway Diff — ${{ matrix.environment }}"
+            echo '```text'
+            cat diff-${{ matrix.environment }}.txt
+            echo '```'
+          } > comment-${{ matrix.environment }}.md
+          cat comment-${{ matrix.environment }}.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post Diff to Pull Request (${{ matrix.environment }})
+        if: github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ai-gateway-diff-${{ matrix.environment }}
+          path: comment-${{ matrix.environment }}.md
+
+      # ── APPLY on merge or manual dispatch ────────────────────────────────
+      - name: Apply Configuration (${{ matrix.environment }})
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          kongctl apply \
+            -f konnect/ai-gateway/environments/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/_base/providers.yaml \
+            -f konnect/ai-gateway/policies/gpt-4o/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/policies/claude/${{ matrix.environment }}.yaml \
+            -f konnect/ai-gateway/_base/models.yaml \
+            --auto-approve \
+            --pat "$KONGCTL_DEFAULT_KONNECT_PAT" \
+            --region "$KONGCTL_DEFAULT_KONNECT_REGION"
